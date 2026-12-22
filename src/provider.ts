@@ -109,6 +109,8 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
   const { repo, ref = 'main', token, recursive = false, include = () => true, apiBase = 'https://api.github.com' } = options;
   const root = (options.path ?? '').replace(/^\/+|\/+$/g, '');
   if (!REPO_RE.test(repo)) throw new GitHubError('config', `"${repo}" is not a GitHub repository name (expected owner/name).`);
+  // `fetch` puts a header it refuses in its error message, the token with it.
+  if (token && /[^\x21-\x7e]/.test(token.trim())) throw new GitHubError('config', 'The token holds a space, a line break or another character no token has: was it pasted whole?');
   const doFetch: FetchLike = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const where = `${repo}@${ref}${root ? `:${root}` : ''}`;
 
@@ -147,12 +149,16 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
 
   interface Entry { type: string; name: string; path: string; size: number; sha: string }
 
-  async function listDir(dir: string): Promise<GitHubFile[]> {
+  async function readFolder(dir: string): Promise<Entry[]> {
     const res = await request(`/repos/${repo}/contents/${encodePath(dir)}`, 'application/vnd.github+json', dir || 'the root folder');
     const body = (await res.json()) as Entry[] | Entry;
     if (!Array.isArray(body)) throw new GitHubError('config', `${dir || 'the root'} in ${where} is a file, not a folder.`);
+    return body;
+  }
+
+  async function listDir(dir: string): Promise<GitHubFile[]> {
     const files: GitHubFile[] = [];
-    for (const e of body) {
+    for (const e of await readFolder(dir)) {
       if (e.type === 'file') {
         const id = root ? e.path.slice(root.length + 1) : e.path;
         files.push({ id, name: e.name, path: e.path, size: e.size, sha: e.sha });
@@ -171,7 +177,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
       return await request(`/repos/${repo}/contents/${encodePath(fullPath(id))}`, accept, id);
     } catch (err) {
       if (!(err instanceof GitHubError && err.code === 'not-found')) throw err;
-      await request(`/repos/${repo}/contents/${encodePath(root)}`, 'application/vnd.github+json', root || 'the root folder');
+      await readFolder(root);
       throw new GitHubNotFoundError(id, where);
     }
   }
@@ -180,7 +186,10 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
     if (!id || id.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) {
       throw new GitHubError('config', `"${id}" is not a file path in ${where}.`);
     }
-    return requestFile(id, 'application/vnd.github.raw+json');
+    const res = await requestFile(id, 'application/vnd.github.raw+json');
+    // For a folder GitHub answers with its listing, as JSON; a file, a `.json` one too, comes as `...raw+json`.
+    if (/^application\/json\b/i.test(res.headers.get('content-type') ?? '')) throw new GitHubNotFoundError(id, where);
+    return res;
   }
 
   const refuse = () => Promise.reject(new Error(READ_ONLY_REASON));
