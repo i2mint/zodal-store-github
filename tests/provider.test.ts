@@ -1,18 +1,21 @@
 import { describe, it, expect } from 'vitest';
-import { createGitHubProvider, GitHubError } from '../src/index.js';
+import * as store from '@zodal/store';
+import { createGitHubProvider, GitHubError, GitHubNotFoundError } from '../src/index.js';
 
 /** A fake api.github.com contents API over an in-memory tree. */
-function fakeGitHub(files: Record<string, string>, opts: { status?: number; rateLimited?: boolean } = {}) {
+function fakeGitHub(files: Record<string, string>, opts: { status?: number; rateLimited?: boolean; after?: { calls: number; status: number } } = {}) {
   const calls: { url: string; headers: Record<string, string>; init: RequestInit }[] = [];
   const fetch = async (url: string, init: RequestInit = {}) => {
     const headers = Object.fromEntries(new Headers(init.headers).entries());
     calls.push({ url, headers, init });
     if (opts.rateLimited) return new Response('limit', { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' } });
     if (opts.status) return new Response('no', { status: opts.status });
+    if (opts.after && calls.length > opts.after.calls) return new Response('no', { status: opts.after.status });
     const u = new URL(url);
     const p = decodeURIComponent(u.pathname.replace(/^\/repos\/[^/]+\/[^/]+\/contents\/?/, ''));
-    if (headers.accept === 'application/vnd.github.raw+json') {
-      return p in files ? new Response(files[p], { status: 200 }) : new Response('nf', { status: 404 });
+    // As GitHub: raw for a file, whatever is in it; a folder's listing comes as JSON all the same.
+    if (headers.accept === 'application/vnd.github.raw+json' && p in files) {
+      return new Response(files[p], { headers: { 'content-type': 'application/vnd.github.raw+json; charset=utf-8' } });
     }
     if (p in files) return Response.json({ type: 'file', name: p.split('/').pop(), path: p, size: files[p]!.length, sha: `sha-${p}` });
     const prefix = p ? `${p}/` : '';
@@ -67,6 +70,59 @@ describe('createGitHubProvider (zodal#120)', () => {
     const err = await offline.getList({}).catch((e) => e);
     expect([err.code, err.status]).toEqual(['network', undefined]);
     expect(() => createGitHubProvider({ repo: 'not a repo' })).toThrow(/owner\/name/);
+  });
+  it('tells a file that is not there from a repository, ref or folder that cannot be read', async () => {
+    const isNotFound = (store as { isNotFound?: (e: unknown) => boolean }).isNotFound;
+    const at = (path: string | undefined, gh = fakeGitHub(files)) => ({ gh, p: createGitHubProvider({ repo: 'me/data', path, token: 'secret-token', fetch: gh.fetch }) });
+    const { gh, p } = at('reports');
+    for (const [id, call] of [['nope.json', () => p.getOne('nope.json')], ['nope.json', () => p.getContent('nope.json')], ['nope.json', () => p.getBytes('nope.json')], ['old', () => p.getOne('old')], ['old', () => p.getContent('old')], ['old', () => p.getBytes('old')]] as const) {
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GitHubError);
+      expect(err).toBeInstanceOf(GitHubNotFoundError);
+      expect(err).toMatchObject({ name: 'NotFound', id, code: 'not-found', status: 404 });
+      if (isNotFound) expect(isNotFound(err)).toBe(true);
+    }
+    expect(gh.calls).toHaveLength(9); // two each for the three missing files, one each for the folder
+    await p.getOne('2026-11.json');
+    expect(gh.calls).toHaveLength(10); // nothing more when the file is there
+
+    for (const [path, opts, code] of [['no-such-folder', {}, 'not-found'], ['reports', { status: 404 }, 'not-found'], ['reports', { status: 403 }, 'forbidden']] as const) {
+      const err = await at(path, fakeGitHub(files, opts)).p.getOne('2026-11.json').catch((e: unknown) => e);
+      expect(err).toMatchObject({ name: 'GitHubError', code });
+    }
+    const file = await at('README.md').p.getOne('x.json').catch((e: unknown) => e);
+    expect(file).toMatchObject({ name: 'GitHubError', code: 'config', message: expect.stringContaining('is a file, not a folder') });
+    for (const status of [401, 403, 500]) {
+      const once = at('reports', fakeGitHub(files, { status }));
+      expect(await once.p.getOne('nope.json').catch((e: unknown) => e)).toMatchObject({ name: 'GitHubError', status });
+      expect(once.gh.calls).toHaveLength(1); // the folder is asked for after a 404 only
+      const second = await at('reports', fakeGitHub(files, { after: { calls: 1, status } })).p.getOne('nope.json').catch((e: unknown) => e);
+      expect(second).toMatchObject({ name: 'GitHubError', status }); // and its own failure is what is reported
+    }
+  });
+  it('takes a token pasted with a line break around it, and prints none, whatever `fetch` says', async () => {
+    const gh = fakeGitHub(files);
+    await createGitHubProvider({ repo: 'me/data', token: '\r\nSECRET\n', fetch: gh.fetch }).getOne('README.md');
+    expect(gh.calls[0]!.headers.authorization).toBe('Bearer SECRET');
+    await createGitHubProvider({ repo: 'me/data', token: ' \n', fetch: gh.fetch }).getOne('README.md');
+    expect(gh.calls[1]!.headers.authorization).toBeUndefined();
+    const chatty = async (_: unknown, init?: RequestInit) => { throw new TypeError(`bad header ${JSON.stringify(init?.headers)}`); };
+    const err = await createGitHubProvider({ repo: 'me/data', token: 'SECRET', fetch: chatty as never }).getList({}).catch((e) => e);
+    expect(err.message).toContain('Bearer [token]');
+    expect(err.message).not.toContain('SECRET');
+  });
+  it('refuses a token `fetch` would refuse, and print in its error', () => {
+    for (const token of ['SEC\nRET', 'SEC RET', 'SEC\u2026']) {
+      let err: unknown;
+      try {
+        createGitHubProvider({ repo: 'me/data', token });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toMatchObject({ code: 'config' });
+      expect((err as Error).message).not.toContain('SEC');
+    }
+    expect(() => createGitHubProvider({ repo: 'me/data', token: 'fine\n' })).not.toThrow(); // `Headers` trims it
   });
   it('is read-only, and says why', async () => {
     const p = createGitHubProvider({ repo: 'me/data', fetch: fakeGitHub(files).fetch });
