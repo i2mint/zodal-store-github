@@ -26,8 +26,8 @@
     "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
-    "@zodal/core": "^0.2.0",
-    "@zodal/store": "^0.2.0"
+    "@zodal/core": "^0.2.0 || ^0.3.0",
+    "@zodal/store": "^0.2.0 || ^0.3.0"
   },
   "devDependencies": {
     "@zodal/core": "^0.2.0",

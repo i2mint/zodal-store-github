@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { createGitHubProvider, GitHubError } from '../src/index.js';
+import * as store from '@zodal/store';
+import { createGitHubProvider, GitHubError, GitHubNotFoundError } from '../src/index.js';
 
 /** A fake api.github.com contents API over an in-memory tree. */
 function fakeGitHub(files: Record<string, string>, opts: { status?: number; rateLimited?: boolean } = {}) {
@@ -67,6 +68,26 @@ describe('createGitHubProvider (zodal#120)', () => {
     const err = await offline.getList({}).catch((e) => e);
     expect([err.code, err.status]).toEqual(['network', undefined]);
     expect(() => createGitHubProvider({ repo: 'not a repo' })).toThrow(/owner\/name/);
+  });
+  it('tells a file that is not there from a repository, ref or folder that cannot be read', async () => {
+    const isNotFound = (store as { isNotFound?: (e: unknown) => boolean }).isNotFound;
+    const at = (path: string | undefined, gh = fakeGitHub(files)) => ({ gh, p: createGitHubProvider({ repo: 'me/data', path, token: 'secret-token', fetch: gh.fetch }) });
+    const { gh, p } = at('reports');
+    for (const [id, call] of [['nope.json', () => p.getOne('nope.json')], ['nope.json', () => p.getContent('nope.json')], ['nope.json', () => p.getBytes('nope.json')], ['old', () => p.getOne('old')]] as const) {
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GitHubError);
+      expect(err).toBeInstanceOf(GitHubNotFoundError);
+      expect(err).toMatchObject({ name: 'NotFound', id, code: 'not-found', status: 404 });
+      if (isNotFound) expect(isNotFound(err)).toBe(true);
+    }
+    expect(gh.calls).toHaveLength(7); // two each for the three missing files, one for the folder
+    await p.getOne('2026-11.json');
+    expect(gh.calls).toHaveLength(8); // nothing more when the file is there
+
+    for (const [path, opts, code] of [['no-such-folder', {}, 'not-found'], ['reports', { status: 404 }, 'not-found'], ['reports', { status: 403 }, 'forbidden']] as const) {
+      const err = await at(path, fakeGitHub(files, opts)).p.getOne('2026-11.json').catch((e: unknown) => e);
+      expect(err).toMatchObject({ name: 'GitHubError', code });
+    }
   });
   it('is read-only, and says why', async () => {
     const p = createGitHubProvider({ repo: 'me/data', fetch: fakeGitHub(files).fetch });

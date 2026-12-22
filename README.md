@@ -30,10 +30,12 @@ Every failure is a `GitHubError` with a `code` and, when GitHub answered, the HT
 |---|---|
 | `unauthorized` | 401: the token is wrong, expired or revoked (or the repository needs one) |
 | `forbidden` | 403: the token cannot read this repository |
-| `not-found` | 404: owner/name, ref or folder is wrong, or the token cannot see the repository |
+| `not-found` | 404: owner/name, ref or folder is wrong, or the token cannot see the repository; as a `GitHubNotFoundError`, no such file in a folder that can be read |
 | `rate-limited` | the API rate limit is used up (the message says when it resets) |
 | `network` | GitHub could not be reached (no `status`) |
 | `config` | the options are wrong (not `owner/name`, a path that is not a file) |
+
+`GitHubNotFoundError` is named `NotFound`, so `isNotFound` of `@zodal/store` 0.3 tells a missing file from a repository that is out of reach (GitHub answers 404 for both; one more request, made only after a 404, tells them apart).
 
 With a `status` on every answered failure, `createTieredProvider` from `@zodal/store` falls back to its cache only when GitHub was unreachable, never on a 401 or 404.
 

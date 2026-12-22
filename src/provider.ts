@@ -12,6 +12,10 @@
  *   `not-found`, `rate-limited`, `network`, `config`) and the HTTP `status` when there was one, so
  *   `createTieredProvider`'s default `fallbackOn` treats a 4xx as an answer and a network failure
  *   as "offline".
+ * - A file that is not there is a `GitHubNotFoundError`, named `NotFound` (what `isNotFound` of
+ *   `@zodal/store` matches). GitHub also answers 404 for a repository, ref or folder that is wrong or
+ *   that the token cannot see, so after a 404 the folder is asked for: only when it is there is the
+ *   file what is missing.
  * - Writes are refused, and the capabilities say so (`writeRefusal`).
  */
 
@@ -47,6 +51,17 @@ export class GitHubError extends Error {
     readonly status?: number,
   ) {
     super(message);
+  }
+}
+
+/** No file has this id, in a folder that can be read. */
+export class GitHubNotFoundError extends GitHubError {
+  override name = 'NotFound';
+  constructor(
+    readonly id: string,
+    where: string,
+  ) {
+    super('not-found', `Item not found: ${id} (no such file in ${where})`, 404);
   }
 }
 
@@ -150,11 +165,22 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
 
   const fullPath = (id: string) => (root ? `${root}/${id}` : id);
 
+  /** A request on one file. After a 404, the folder says whether the file is missing or all of it is out of reach. */
+  async function requestFile(id: string, accept: string): Promise<Response> {
+    try {
+      return await request(`/repos/${repo}/contents/${encodePath(fullPath(id))}`, accept, id);
+    } catch (err) {
+      if (!(err instanceof GitHubError && err.code === 'not-found')) throw err;
+      await request(`/repos/${repo}/contents/${encodePath(root)}`, 'application/vnd.github+json', root || 'the root folder');
+      throw new GitHubNotFoundError(id, where);
+    }
+  }
+
   async function raw(id: string): Promise<Response> {
     if (!id || id.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) {
       throw new GitHubError('config', `"${id}" is not a file path in ${where}.`);
     }
-    return request(`/repos/${repo}/contents/${encodePath(fullPath(id))}`, 'application/vnd.github.raw+json', id);
+    return requestFile(id, 'application/vnd.github.raw+json');
   }
 
   const refuse = () => Promise.reject(new Error(READ_ONLY_REASON));
@@ -187,9 +213,9 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
     },
 
     async getOne(id: string): Promise<GitHubFile> {
-      const res = await request(`/repos/${repo}/contents/${encodePath(fullPath(id))}`, 'application/vnd.github+json', id);
+      const res = await requestFile(id, 'application/vnd.github+json');
       const e = (await res.json()) as Entry;
-      if (Array.isArray(e) || e.type !== 'file') throw new GitHubError('not-found', `${id} in ${where} is not a file.`, 404);
+      if (Array.isArray(e) || e.type !== 'file') throw new GitHubNotFoundError(id, where);
       return { id, name: e.name, path: e.path, size: e.size, sha: e.sha };
     },
 
