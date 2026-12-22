@@ -100,6 +100,17 @@ describe('createGitHubProvider (zodal#120)', () => {
       expect(second).toMatchObject({ name: 'GitHubError', status }); // and its own failure is what is reported
     }
   });
+  it('takes a token pasted with a line break around it, and prints none, whatever `fetch` says', async () => {
+    const gh = fakeGitHub(files);
+    await createGitHubProvider({ repo: 'me/data', token: '\r\nSECRET\n', fetch: gh.fetch }).getOne('README.md');
+    expect(gh.calls[0]!.headers.authorization).toBe('Bearer SECRET');
+    await createGitHubProvider({ repo: 'me/data', token: ' \n', fetch: gh.fetch }).getOne('README.md');
+    expect(gh.calls[1]!.headers.authorization).toBeUndefined();
+    const chatty = async (_: unknown, init?: RequestInit) => { throw new TypeError(`bad header ${JSON.stringify(init?.headers)}`); };
+    const err = await createGitHubProvider({ repo: 'me/data', token: 'SECRET', fetch: chatty as never }).getList({}).catch((e) => e);
+    expect(err.message).toContain('Bearer [token]');
+    expect(err.message).not.toContain('SECRET');
+  });
   it('refuses a token `fetch` would refuse, and print in its error', () => {
     for (const token of ['SEC\nRET', 'SEC RET', 'SEC\u2026']) {
       let err: unknown;

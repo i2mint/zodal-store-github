@@ -80,7 +80,10 @@ export interface GitHubProviderOptions {
   include?: (file: GitHubFile) => boolean;
   /** `fetch`. Default: `globalThis.fetch`. */
   fetch?: FetchLike;
-  /** API origin (GitHub Enterprise). Default: `'https://api.github.com'`. */
+  /**
+   * API origin (GitHub Enterprise). Default: `'https://api.github.com'`. A proxy in front of it must
+   * pass the `Content-Type` on: it tells a file from a folder.
+   */
   apiBase?: string;
 }
 
@@ -106,11 +109,12 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
   getBytes(id: string): Promise<Uint8Array>;
   getUrl(id: string, field: string): Promise<string | null>;
 } {
-  const { repo, ref = 'main', token, recursive = false, include = () => true, apiBase = 'https://api.github.com' } = options;
+  const { repo, ref = 'main', recursive = false, include = () => true, apiBase = 'https://api.github.com' } = options;
   const root = (options.path ?? '').replace(/^\/+|\/+$/g, '');
   if (!REPO_RE.test(repo)) throw new GitHubError('config', `"${repo}" is not a GitHub repository name (expected owner/name).`);
-  // `fetch` puts a header it refuses in its error message, the token with it.
-  if (token && /[^\x21-\x7e]/.test(token.trim())) throw new GitHubError('config', 'The token holds a space, a line break or another character no token has: was it pasted whole?');
+  // Pasted with the line break around it, say; `fetch` puts a header it refuses in its message, the token with it.
+  const token = options.token?.trim() || undefined;
+  if (token && /[^\x21-\x7e]/.test(token)) throw new GitHubError('config', 'The token holds a space, a line break or another character no token has: was it pasted whole?');
   const doFetch: FetchLike = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const where = `${repo}@${ref}${root ? `:${root}` : ''}`;
 
@@ -122,7 +126,8 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
     try {
       res = await doFetch(url, { headers, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-cache' });
     } catch (e) {
-      throw new GitHubError('network', `Could not reach ${new URL(apiBase).host} (${(e as Error)?.message ?? 'network error'}).`);
+      const why = String((e as Error)?.message ?? 'network error');
+      throw new GitHubError('network', `Could not reach ${new URL(apiBase).host} (${token ? why.replaceAll(token, '[token]') : why}).`);
     }
     if (res.ok) return res;
     throw failure(res, what);
@@ -152,7 +157,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
   async function readFolder(dir: string): Promise<Entry[]> {
     const res = await request(`/repos/${repo}/contents/${encodePath(dir)}`, 'application/vnd.github+json', dir || 'the root folder');
     const body = (await res.json()) as Entry[] | Entry;
-    if (!Array.isArray(body)) throw new GitHubError('config', `${dir || 'the root'} in ${where} is a file, not a folder.`);
+    if (!Array.isArray(body)) throw new GitHubError('config', `${dir || 'the root'} in ${where} is a file, not a folder.`, 400);
     return body;
   }
 
